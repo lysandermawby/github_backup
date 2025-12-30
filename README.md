@@ -29,3 +29,15 @@ chmod +x github_backup.sh
 
 This will query the Github API for a list of your repositories, and will locally clone them (as mirror repositories for reduced disk usage) in the directory where the `github_backup.sh` script is located.
 
+## Setup Crontab
+
+You may wish to set up an automation to perform this backup at a regular basis. After all, what use is a backup that you only run when you remember you have important files you might lose!
+
+You might want to run the following commands (with your settings inserted) to add an automatic execution of this script to your crontab. 
+
+```bash
+SCRIPT_PATH="$HOME/path/to/your/github-backup.sh"  # UPDATE THIS PATH
+CRON_SCHEDULE="0 2 * * *"  # 2 AM daily - adjust as needed
+CRON_ENTRY="$CRON_SCHEDULE $SCRIPT_PATH" # create cron schedule
+(crontab -l 2>/dev/null; echo "$CRON_ENTRY") | crontab - # add an entry to your crontab
+```

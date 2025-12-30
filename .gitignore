@@ -7,3 +7,5 @@
 # ignoring environment variables
 .env
 
+# ignoring the log
+github-backup.log
