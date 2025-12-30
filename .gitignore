@@ -1,0 +1,9 @@
+# .gitignore file is configured to ignore everything in a subdirectory
+# this is under the assumption that the script github_backup.sh will add many files to this directory, which may be inadvertently added to this git tracking system
+
+# ignores everything in a subdirectory
+*/*
+
+# ignoring environment variables
+.env
+
