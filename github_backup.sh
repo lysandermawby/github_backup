@@ -1,110 +1,118 @@
 #!/bin/bash
+# Back up every repository on a GitHub account as bare mirror clones.
+# Each backup directory is a complete bare repo (full history, all branches and tags).
+# To get a normal working copy from a backup:  git clone <backup_dir>/<repo> <somewhere>
 
-: << EOF
-Download all data from a given github account.
-Used to act as a backup for my github. If I want to be careful I could set up a cron job to run this repeatedly.
-EOF
+set -euo pipefail
 
-# print with an attached timestamp
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BACKUP_DIR="$SCRIPT_DIR"
+LOGFILE="$BACKUP_DIR/github-backup.log"
+PAGE_SIZE=100
+
 print_stamp() {
-	timestamp=$(date '+%Y-%m-%d %H:%M:%S')
-	echo "$timestamp: $1"
+	echo "$(date '+%Y-%m-%d %H:%M:%S'): $*"
 }
 
-# set the directory where the backup are going to be made
-BACKUP_DIR="$HOME/Documents/Programming/github_backup" # should be where this script is run
-mkdir -p "$BACKUP_DIR" # creating the backup dir
-LOGFILE_NAME="github-backup.log"
+mkdir -p "$BACKUP_DIR"
+print_stamp "Redirecting output to: $LOGFILE"
+exec >> "$LOGFILE" 2>&1
 
-print_stamp "Redirecting output to: $BACKUP_DIR/$LOGFILE_NAME"
+# Load GITHUB_USER / GITHUB_TOKEN by absolute path so this works from cron or any directory
+if [ ! -f "$SCRIPT_DIR/.env" ]; then
+	print_stamp "ERROR: $SCRIPT_DIR/.env not found"
+	exit 1
+fi
+# shellcheck source=/dev/null
+. "$SCRIPT_DIR/.env"
+GITHUB_USER="${GITHUB_USER:-}"
+GITHUB_TOKEN="${GITHUB_TOKEN:-}"
+export GITHUB_TOKEN # the git credential helper below reads it from the environment
 
-# redirect all output to a log file
-exec >> "$BACKUP_DIR/$LOGFILE_NAME" 2>&1
-
-# exit on error
-set -e
-
-# storing to return to later
-INITIAL_DIR=$(pwd)
-
-trap 'cd "$INITIAL_DIR"' INT EXIT TERM
-
-# exporting environment variables
-. .env # gives the variables GITHUB_USER and GITHUB_TOKEN 
-
-# check that the directory exists
-cd "$BACKUP_DIR" # make sure you're in the correct directory
-
+cd "$BACKUP_DIR"
 print_stamp ""
-print_stamp "Beginning backup: [$(date '+%Y-%m-%d %H:%M:%S')]"
-print_stamp ""
+print_stamp "Beginning backup"
 
-# find all available repos on the account
-# Build the base curl command depending on authentication
-PAGE_SIZE=100 # when using the Github API, a page size of maximum 100 is recommended
-if [ -z "$GITHUB_TOKEN" ]; then
-	CURL_CMD="curl -s https://api.github.com/users/$GITHUB_USER/repos?per_page=$PAGE_SIZE"
+# Build the request as an array (no eval), so '&' stays part of the URL
+if [ -n "$GITHUB_TOKEN" ]; then
+	API_BASE="https://api.github.com/user/repos?affiliation=owner&"
+	CURL_AUTH=(-H "Authorization: Bearer $GITHUB_TOKEN")
+elif [ -n "$GITHUB_USER" ]; then
+	API_BASE="https://api.github.com/users/$GITHUB_USER/repos?"
+	CURL_AUTH=()
 else
-	CURL_CMD="curl -s -H \"Authorization: token $GITHUB_TOKEN\" https://api.github.com/user/repos?affiliation=owner&per_page=$PAGE_SIZE"
+	print_stamp "ERROR: neither GITHUB_TOKEN nor GITHUB_USER is set in .env"
+	exit 1
 fi
 
 REPOS=()
 PAGE=1
 while true; do
-	# find the repos on this page
-	PAGE_REPOS=($(eval "$CURL_CMD&page=$PAGE" | grep -o '"clone_url": "[^"]*' | cut -d'"' -f4))
+	RESPONSE=$(curl -sS -w '\n%{http_code}' "${CURL_AUTH[@]}" \
+		-H "Accept: application/vnd.github+json" \
+		"${API_BASE}per_page=${PAGE_SIZE}&page=${PAGE}")
+	HTTP_CODE="${RESPONSE##*$'\n'}"
+	BODY="${RESPONSE%$'\n'*}"
 
-	# if no new repos are found, end the loop
-	[ ${#PAGE_REPOS[@]} -eq 0 ] && break
+	if [ "$HTTP_CODE" != "200" ]; then
+		print_stamp "ERROR: GitHub API returned HTTP $HTTP_CODE on page $PAGE:"
+		echo "$BODY"
+		exit 1
+	fi
 
-	# adding repos found
+	mapfile -t PAGE_REPOS < <(grep -o '"clone_url": *"[^"]*"' <<< "$BODY" | cut -d'"' -f4)
+
+	if [ ${#PAGE_REPOS[@]} -eq 0 ]; then
+		break
+	fi
+
 	REPOS+=("${PAGE_REPOS[@]}")
-
 	print_stamp "Fetched page $PAGE: ${#PAGE_REPOS[@]} repositories"
 
-	# terminating the loop if fewer than PAGE_SIZE repos had been found
-	[ ${#PAGE_REPOS[@]} -lt "$PAGE_SIZE" ] && break
-
-	# incrementing the page
-	((PAGE++))
+	if [ ${#PAGE_REPOS[@]} -lt "$PAGE_SIZE" ]; then
+		break
+	fi
+	PAGE=$((PAGE + 1))
 done
 
-
-# echo "${REPOS[@]}" # displaying all available repositories
 if [ ${#REPOS[@]} -eq 0 ]; then
-	print_stamp "\033[0;31mFound no repositories. Please check your access credentials and network connectivity\033[0m"
+	print_stamp "ERROR: API request succeeded but returned no repositories"
 	exit 1
-else
-	print_stamp "Found ${#REPOS[@]} repositories."
 fi
+print_stamp "Found ${#REPOS[@]} repositories"
 
+# Run git with the token supplied by a one-off credential helper,
+# so it never appears in a URL, the process list, or .git/config
+git_auth() {
+	if [ -n "$GITHUB_TOKEN" ]; then
+		git -c credential.helper= \
+			-c credential.helper='!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f' \
+			"$@"
+	else
+		git "$@"
+	fi
+}
+
+FAILED=()
 for REPO_URL in "${REPOS[@]}"; do
 	REPO_NAME=$(basename "$REPO_URL" .git)
 
-	# adding the authentication token into the URL
-	if [ -n "$GITHUB_TOKEN" ]; then
-		AUTH_URL=$(echo "$REPO_URL" | sed "s|https://|https://${GITHUB_TOKEN}@|")
-	else
-		AUTH_URL="$REPO_URL"
-	fi
-	
 	if [ -d "$REPO_NAME" ]; then
-		print_stamp "Found existing directory for $REPO_NAME. Pulling any further updates"
-		cd "$REPO_NAME"
-		git remote set-url origin "$AUTH_URL" # adding authentication token
-		git remote update --prune
-		git remote set-url origin "$REPO_URL" # reverting url to unauthenticated version
-		cd ..
+		print_stamp "Updating $REPO_NAME"
+		if ! git_auth -C "$REPO_NAME" remote update --prune; then
+			FAILED+=("$REPO_NAME")
+		fi
 	else
-		print_stamp "Nothing found for $REPO_NAME. Cloning into new directory"
-		git clone --mirror "$AUTH_URL" "$REPO_NAME"
-		cd "$REPO_NAME"
-		git remote set-url origin "$REPO_URL" # setting the url to be the unauthenticated version
-		cd ..
+		print_stamp "Cloning $REPO_NAME"
+		if ! git_auth clone --mirror "$REPO_URL" "$REPO_NAME"; then
+			FAILED+=("$REPO_NAME")
+		fi
 	fi
 done
 
-cd "$INITIAL_DIR"
+if [ ${#FAILED[@]} -gt 0 ]; then
+	print_stamp "Finished with ${#FAILED[@]} failure(s): ${FAILED[*]}"
+	exit 1
+fi
 
-print_stamp "\033[0;32mDone\033[0m"
-
+print_stamp "Done: ${#REPOS[@]} repositories backed up"
